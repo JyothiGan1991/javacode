@@ -1,0 +1,270 @@
+================================================================================
+PROJECT DESCRIPTIONS
+================================================================================
+Generated from source ZIP analysis of Con Edison Load Shedding / AMI / Remote
+Connect-Disconnect related applications.
+================================================================================
+
+
+--------------------------------------------------------------------------------
+SHORT DESCRIPTIONS (ALL PROJECTS)
+--------------------------------------------------------------------------------
+
+1. AMMClientsrc
+   Spring Boot client that exposes REST APIs to look up meter MAC IDs and to
+   issue remote connect/disconnect jobs against the Device Manager / Job Manager
+   (RSM/HES) web services.
+
+2. AOCCWSsrc
+   Base Spring Boot / Spring WS application that registers remote connect and
+   disconnect jobs via the /register/remotejob endpoint (AOCCWS).
+
+3. AOCCWS-src-complete
+   Complete AOCCWS application including the additive NMS Outage scheduled job
+   support on top of the base remote-job registration functionality.
+
+4. aoccws-nms-outage-changes
+   Incremental patch set that adds the NMS Outage scheduled job, DAO, service,
+   properties and database script to AOCCWS with zero impact on existing flows.
+
+5. AsyncConnectsrc
+   Batch-style Spring Boot job that continuously polls for pending meters and
+   asynchronously issues remote connect requests (via AMM) using a thread pool.
+
+6. AsyncDisconnectsrc
+   Batch-style Spring Boot job that continuously polls for pending meters and
+   asynchronously issues remote disconnect requests (via AMM) using a thread pool.
+
+7. retryconnectsrc
+   Spring Boot retry service that evaluates timed-out connect events and
+   re-registers them with AOCCWS according to configurable retry limits and
+   timeouts.
+
+8. retrydisconnectsrc
+   Spring Boot retry service that evaluates timed-out disconnect events and
+   re-registers them with AOCCWS according to configurable retry limits and
+   timeouts.
+
+9. Eventbrlistenersrc
+   Spring Boot JMS listener that consumes FindEventResponse messages from a
+   TIBCO EMS queue (SSN Event Manager), unmarshals the XML and persists results
+   into the LSB_EVT_RESPONSE table.
+
+10. ods-event-listener-main
+    Spring Boot ODS (Outage Detection System) event listener that consumes
+    EndDeviceEvents from TIBCO, classifies outage/restore events by region, and
+    publishes them to CECONY and ONR queues while persisting to the database.
+
+11. lsarccbackendsrc
+    Spring Boot backend for the Load Shedding / Remote Connect-Control (RCC)
+    application providing REST APIs for connect/disconnect operations, open
+    events, finalization, user management and reporting.
+
+12. rccapienginesrc
+    Extended/variant of the LSA RCC API engine with additional domain objects,
+    authentication controller and configuration for the full Remote Connect
+    Control API surface.
+
+13. Customefilterbackendsrc
+    Spring Boot + JPA backend supporting custom filtering and management of
+    execute/finalize event lists, user roles, login and reporting for the AOCC
+    / Load Shedding workflow.
+
+
+--------------------------------------------------------------------------------
+DETAILED DESCRIPTIONS (ALL PROJECTS)
+--------------------------------------------------------------------------------
+
+1. AMMClientsrc
+   Package: com.coned.amm
+   Technology: Spring Boot, Spring Web, JAX-WS client stubs for Device Manager
+   and Job Manager web services.
+
+   Purpose:
+   Acts as a thin REST façade in front of the legacy Device Manager (DMGR) and
+   Job Manager (RSM/HES) SOAP services used for Advanced Metering Management.
+   Operators or upstream systems call simple REST endpoints; the client
+   translates them into the corresponding SOAP calls.
+
+   Key capabilities:
+   - GET /mac-id/{meter-id} – resolve meter number to MAC ID via Device Manager.
+   - GET /meter/disconnect/{meter-id}/{mac-id} and connect variants – submit
+     remote provisioning (connect/disconnect) jobs.
+   - Job status and switch-status / switch-results queries against Job Manager
+     and Device Results services.
+   - Generated JAXB stubs under packages such as devicemanager_ws and
+     jobmanager_ws.
+   - Configurable via AppConfig, GlobalProperties and RSMConfig.
+
+   Typical deployment: WAR or executable Spring Boot application that other
+   Con Edison load-shedding components (AsyncConnect, AsyncDisconnect, Retry
+   services) call when they need to interact with the HES.
+
+2. AOCCWSsrc
+   Package: com.coned.aoccws
+   Technology: Spring Boot, Spring Web, ServletInitializer for traditional
+   deployment, externalized config.properties.
+
+   Purpose:
+   Core “AOCC Web Service” that accepts remote connect/disconnect job
+   registration requests from the Load Shedding / AOCC front-end or other
+   orchestrators and persists them for later asynchronous processing.
+
+   Key capabilities:
+   - POST /register/remotejob – validates an AoccRequest (via AoccRequestValidator)
+     and delegates to RemoteConnectDisconnectServ / AMMDao to store the job.
+   - Custom exception handling (AMMException, ExceptionControllerAdvice).
+   - Context path typically /AOCCWS.
+   - External configuration loaded from ${external.config}/config.properties.
+
+   This is the baseline version without the later NMS Outage scheduled-job
+   features.
+
+3. AOCCWS-src-complete
+   Same base as AOCCWSsrc plus the full set of NMS Outage additions:
+   - @EnableScheduling on AoccwsApplication.
+   - NmsOutageScheduledJob, NmsOutageService, NmsOutageDao.
+   - PendingNmsOutage bean.
+   - config-nms-outage.properties and queries-nms-outage.properties.
+   - Support for a mute / “already sent” table so that completed disconnect
+     jobs can be published to NMS (Network Management System) without
+     re-processing.
+
+   The original /register/remotejob flow remains completely unchanged.
+
+4. aoccws-nms-outage-changes
+   Purpose:
+   Stand-alone change package that documents and supplies only the files needed
+   to add the NMS Outage job to an existing AOCCWS deployment with zero impact
+   on production behaviour when the feature flag is left off.
+
+   Contents:
+   - README_NMS_OUTAGE_CHANGES.md explaining safe deployment steps.
+   - SQL script to create the LSB_NMS_OUTAGE_SENT mute table + sequence.
+   - New Java classes (DAO, Service, Scheduled Job, DTO).
+   - Properties files for feature flag (nms.outage.job.enabled) and cron
+     expression.
+   - Minimal change to AoccwsApplication (@EnableScheduling only).
+
+   Designed so the scheduled method can be registered but immediately exits
+   until the flag is turned on after SQL and message-format TODOs are resolved.
+
+5. AsyncConnectsrc
+   Package: com.coned.rsmc
+   Technology: Spring Boot, CommandLineRunner, RestTemplate, thread pool
+   (ExecutorService).
+
+   Purpose:
+   Long-running batch process that repeatedly:
+   1. Queries the database for meters that need a remote connect.
+   2. Splits the list into configurable chunks.
+   3. Submits parallel HTTP calls (via AMMClient or equivalent) to perform the
+      connect.
+   4. Persists resulting job IDs (or records failures when job-id = 0).
+
+   Key classes: AppRunner (infinite loop), ConnectService, Task (Callable),
+   OutageRepository. Runs until the JVM is stopped; context is closed after
+   each cycle in some configurations.
+
+6. AsyncDisconnectsrc
+   Package: com.coned.rsmd
+   Almost identical architecture to AsyncConnectsrc but oriented toward remote
+   disconnect operations. Uses DisconnectService, the same chunked
+   multi-threaded pattern, and persists disconnect job IDs. Shares the same
+   design goals: high-throughput asynchronous processing of pending meters
+   without blocking the interactive AOCCWS path.
+
+7. retryconnectsrc
+   Package: com.coned.rc
+   Technology: Spring Boot, RestTemplate with explicit connect/read timeouts,
+   DAO layer.
+
+   Purpose:
+   Monitors connect-related events that have not completed within configurable
+   time windows. Calculates timeouts based on event age, retry count, and
+   base/min/max limits, then re-registers eligible meters with AOCCWS
+   (aocc_register_url) so they can be retried. Prevents permanent stuck
+   jobs while respecting a maximum retry count.
+
+8. retrydisconnectsrc
+   Package: com.coned.rd
+   Mirror image of retryconnectsrc for disconnect events. Same timeout /
+   retry-count logic, same re-registration pattern against AOCCWS, but operates
+   on the disconnect event and meter tables.
+
+9. Eventbrlistenersrc
+   Package: com.coned.event (+ large generated SSN schema packages)
+   Technology: Spring Boot, Spring JMS, TIBCO EMS (TibjmsQueueConnectionFactory),
+   JAXB unmarshalling of SSN Event Manager v2.6 schemas.
+
+   Purpose:
+   Listens on a TIBCO queue (tibco.ssn.ods.queue) for FindEventResponseType
+   messages produced by the SSN / HES Event Manager bridge. Unmarshals the XML,
+   extracts event results and writes them into the LSB_EVT_RESPONSE (or
+   equivalent) table via EventRepository. Provides the “event bridge” link
+   between the meter data platform and the load-shedding database.
+
+10. ods-event-listener-main
+    Package: com.coned.odsListener (+ com.tibco.ods generated types)
+    Technology: Spring Boot, JMS, JAXB, multiple MessagePublisher implementations.
+
+    Purpose:
+    Consumes EndDeviceEvents (outage / restore / status) from the ODS feed.
+    Classifies each event by region code (CECONY vs ONR, with suppression lists),
+    persists the normalized ODSEvent records, and routes messages to the
+    appropriate downstream queues:
+    - ceconyOutageQueuePublisher / ceconyRestoreQueuePublisher
+    - onrQueuePublisher
+    Supports region-specific filtering so that only relevant events reach each
+    downstream system.
+
+11. lsarccbackendsrc
+    Package: com.coned.ls
+    Technology: Spring Boot, Spring Security / custom interceptors, REST
+    controllers, domain model for meter events.
+
+    Purpose:
+    Backend API for the Load Shedding / Remote Connect Control (RCC) user
+    interface. Exposes endpoints under paths such as /lsa-rcc-connect for:
+    - Searching meters and open events
+    - Initiating and tracking connect / disconnect operations
+    - Finalizing events and sub-events
+    - User login / logout and role management
+    - Reporting
+    Includes CORS filter, API security interceptor and response mappers that
+    shape data for the front-end.
+
+12. rccapienginesrc
+    Package: com.coned.ls (ApiEngineApplication)
+    Technology: Same stack as lsarccbackendsrc with additional configuration
+    (WebConfig, ServletInitializer, richer ObjectMapper) and extra domain
+    classes (ActiveMetersEventLoad, FilterAttribute, ExecuteExternalCall, etc.).
+
+    Purpose:
+    More complete or later revision of the RCC API engine. Contains the same
+    core controllers (RCCConnectController, RCCDisconnectController,
+    ReportController, UserManagementController) plus AuthenticationController
+    and expanded domain support. Serves as the primary API surface used by the
+    Load Shedding application for both interactive and batch-driven remote
+    connect/disconnect workflows.
+
+13. Customefilterbackendsrc
+    Package: com.coned (+ com.coned.jpa, com.coned.um, com.coned.model)
+    Technology: Spring Boot, Spring Data JPA, caching, custom login
+    (JAAS-style CallbackHandler).
+
+    Purpose:
+    Provides the data and business services behind “custom filter” and event-
+    list management screens in the AOCC / Load Shedding application. Key
+    responsibilities:
+    - CRUD-style management of ExecuteEventList / ExecuteEventListDetails
+    - Finalize and Reject event list operations
+    - User, Role and login management
+    - Reporting endpoints
+    Works with JPA repositories and is designed to support complex filtering
+    of meters and events before they are submitted for remote connect or
+    disconnect.
+
+================================================================================
+END OF DOCUMENT
+================================================================================
