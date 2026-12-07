@@ -1,0 +1,117 @@
+AMI Load Shed – Auto Outage Ticket Creation
+Detailed Design Explanation
+
+============================================================
+Background (Why this was needed)
+============================================================
+
+Previously, when the control center used the AMI Load Shed application to turn 
+off customer meters (to reduce load), the system did not automatically create 
+outage tickets in NMS. 
+
+Operators had to either wait for the customer to call or create the tickets 
+manually. This was incomplete and time-consuming.
+
+The enhancement we implemented automatically creates an outage ticket in NMS 
+for every meter that is successfully disconnected during a Load Shed event.
+
+
+============================================================
+Step-by-Step New Flow
+============================================================
+
+1. Operator starts a Load Shed event
+   - The operator uses the existing LSA (Load Shed Application) screen and 
+     selects the meters/areas that need to be disconnected.
+   - The system stores this request in the database (which meters, event name, etc.).
+
+
+2. Application sends Disconnect commands to the meters
+   - The existing part of the application (LSA_AOCC) keeps checking the database 
+     for pending disconnect requests.
+   - For each meter, it sends a “Disconnect” command to the AMI Head-End System 
+     (HES / ITRON).
+   - HES is the system that actually talks to the physical meters.
+
+
+3. Successful Disconnect is recorded
+   - When HES accepts the disconnect command, the application:
+     • Saves the job details.
+     • Records the exact time the disconnect command was sent.
+     • Marks that meter as “In Progress / Successful”.
+
+
+4. New step – Stage the Outage Ticket (this is the main new work)
+   - Immediately after a successful disconnect, the application creates a record 
+     in a new table called LSB_AMILS_TICKETS.
+   - This record contains:
+     • Which Load Shed Event it belongs to (Event Name + Event ID)
+     • Which meter was disconnected
+     • The exact time the disconnect happened
+     • A unique External ID (so the ticket is not created twice)
+     • Remarks text: “Customer affected by AMI Load Shed event <Event Name>”
+     • Status = PENDING
+
+
+5. Application prepares and sends the ticket to NMS
+   - Another part of the same application (we call this LSA_RCC logic) keeps 
+     looking for any tickets that are still in PENDING status.
+   - For each pending ticket it:
+     • Builds a message in the format that NMS / BizTalk already understands 
+       (similar to the existing trouble-call messages).
+     • Puts the correct values:
+         - Clue Code        = AMILS
+         - Power Status     = NL (No Light)
+         - Remarks with the Event Name
+         - Start time of the outage = the time the disconnect was sent
+     • Publishes this message to the NMS Queue (Azure Service Bus or IBM MQ).
+
+
+6. Middleware (BizTalk) creates the actual NMS ticket
+   - BizTalk (or Boomi) picks up the message from the queue.
+   - It creates a real outage ticket inside NMS with Clue Code AMILS.
+   - The ticket automatically goes into the AMILS work queue.
+
+
+7. Operators see the tickets in NMS
+   - Control center operators can now see all the Load Shed outages in the 
+     AMILS queue.
+   - They can track, manage, and later restore them properly.
+   - Every ticket clearly shows which Load Shed event caused it.
+
+
+============================================================
+Simple Summary
+============================================================
+
+“When an operator runs a Load Shed event and meters are successfully 
+disconnected, the application now automatically creates a staging record for 
+each meter.  
+
+Then it builds a standard outage message (with clue code AMILS, the event name, 
+and the exact disconnect time) and sends it to the NMS queue.  
+
+BizTalk picks it up and creates the actual outage ticket in NMS, which lands 
+in the AMILS work queue.  
+
+So operators no longer have to create these tickets manually. Everything is 
+automatic, traceable, and linked back to the original Load Shed event.”
+
+
+============================================================
+Important Points 
+============================================================
+
+• Tickets are created only after a successful disconnect (not before).
+• All tickets from the same Load Shed batch share the same start time.
+• The Event Name and Event ID are stored so we can track and report later.
+• The publishing part currently writes the full message to the logs (for testing). 
+  In production we will point it to the real Azure Service Bus / IBM MQ queue 
+  once NMS and middleware teams confirm the exact queue name and format.
+• This is an enhancement to the existing application – the original 
+  disconnect/connect logic remains the same.
+
+
+============================================================
+End of Document
+============================================================
