@@ -1,0 +1,422 @@
+================================================================================
+RCC API ENGINE – CURRENT DESIGN, FLOW & HOW TO IMPLEMENT AMILS OUTAGE TICKETS
+================================================================================
+
+Document purpose
+----------------
+1. Explain the current design and flow of the RCC API Engine application
+2. Give enough detail to understand what the application does today
+3. Explain how the AMILS auto outage ticket creation requirement can be
+   implemented inside this same application
+
+
+================================================================================
+PART 1 – WHAT IS THE RCC API ENGINE?
+================================================================================
+
+Name / module
+  RCC API Engine (rccapienginesrc)
+
+Role
+  Backend REST API layer for the AMI Load Shed (LSA) RCC (Regional Control
+  Center) UI. Operators use the UI to select meters, create/finalize Load Shed
+  events (disconnect and connect), search/filter, run reports, and manage users.
+
+Technology
+  - Java / Spring Boot
+  - REST controllers
+  - JDBC + Oracle stored procedures / SQL (via JdbcTemplate / SimpleJdbcCall)
+  - Multiple datasources via JNDI:
+      lsdbds, vcapds, stardb, lsarccds
+  - External config:
+      config.file.path=/home/coned/LoadShedding/RCC/config.properties
+      query.file.path=/home/coned/LoadShedding/RCC
+  - Deployable as standalone or under a servlet container (Weblogic jars present)
+
+Main package
+  com.coned.ls
+
+
+================================================================================
+PART 2 – HIGH-LEVEL ARCHITECTURE (CURRENT)
+================================================================================
+
+  UI (RCC Web)
+       |
+       | HTTPS REST
+       v
+  Controllers
+    - RCCDisconnectController   (/rcc/disconnect/...)
+    - RCCConnectController      (/rcc/connect/... or similar)
+    - ReportController
+    - UserManagementController
+    - AuthenticationController
+       |
+       v
+  Services
+    - MetersEventFinalizeService
+    - MeterEventValidateService
+    - OpenEventService
+    - MeterEventConnectService
+    - MeterFilterService
+    - ReportService
+    - UserManagementService
+    - AuthorizationService
+       |
+       v
+  Repositories (Jdbc*)
+    - Call SQL / stored procedures on Oracle
+    - Tables such as:
+        LS_METER_EVENT_LOAD
+        LS_FINALIZE_EVENT_LIST / DETAILS
+        LS_EXECUTE_EVENT_LIST / DETAILS
+        LSB_DISCONNECT_* / LSB_CONNECT_* (Load Shed execution side)
+        LSB_EVT_RESPONSE, LSB_DISC_JOB, etc.
+       |
+       v
+  Oracle DB (Load Shed schema + related schemas)
+
+
+Important related processes (OUTSIDE this app)
+  - LSA AOCC / NewLoadShed style process: actually talks to HES (ITRON) to
+    perform Disconnect / Connect on meters and records job results.
+  - Middleware (BizTalk / Boomi) and NMS for outage tickets (today mostly manual
+    for Load Shed outages).
+
+
+================================================================================
+PART 3 – CURRENT DISCONNECT FLOW (OPERATOR VIEW)
+================================================================================
+
+1. Operator opens RCC UI for Disconnect.
+
+2. UI calls APIs such as:
+   GET  /rcc/disconnect/events/open/meters?fields=boro|event_name
+   GET  /rcc/disconnect/events/open/meters/{borough}
+   POST /rcc/disconnect/events/meters          (list / validate meters)
+   POST /rcc/disconnect/events/search/meters
+   GET  /rcc/disconnect/events/meters/fields/{borough}
+   PUT  /rcc/disconnect/events/status/meters   (lock / unlock)
+
+3. Operator selects meters for a Load Shed event and finalizes:
+   POST /rcc/disconnect/events/finalize/meters
+        body: MeterEventFinalize (borough, eventName, listOfMeters, ...)
+        header: adid (operator id)
+
+4. Controller → MetersEventFinalizeService.finalizeMeterEvent(...)
+                → JdbcMetersEventFinalizeRepository.finalizeMeterEvent(...)
+
+5. Repository:
+   - Checks event is not already finalized
+   - Persists finalize details (batch of meters)
+   - Unlocks event when done
+   - Returns success / error codes
+
+6. After finalize, a separate execution path (Execute External Call / stored
+   procedures such as SP_FIN_MET_DET_FOR_EXECUTE, SP_EXECUTE_MET_LIST) moves
+   meters into “execute” lists. Downstream AOCC/HES processes then send the
+   actual Disconnect commands to meters and write results into:
+      LSB_DISCONNECT_REQUESTS
+      LSB_DISCONNECT_METERS
+      LSB_DISC_JOB
+      LSB_EVT_RESPONSE   (e.g. EVT_REMOTE_DISCONNECT_SUCCESS)
+
+7. Connect side is analogous (RCCConnectController + connect services).
+
+8. Reports (CUSTOMER_DISCONNECT_REPORT, CONNECTED_METER_REPORT, etc.) read
+   from finalize/execute tables and job/response tables for operators.
+
+
+Key point
+---------
+Today, when a meter is successfully disconnected by HES, NO automatic NMS
+outage ticket is created. Operators must rely on customer calls or create
+tickets manually. That is the gap the AMILS enhancement closes.
+
+
+================================================================================
+PART 4 – MAIN COMPONENTS (CURRENT CODE MAP)
+================================================================================
+
+Config
+  ApiEngineApplication.java   – Spring Boot entry, ObjectMapper, view config
+  WebConfig.java
+  ServletInitializer.java     – WAR deployment support
+
+Controllers
+  RCCDisconnectController     – all disconnect REST APIs
+  RCCConnectController        – connect REST APIs
+  ReportController
+  UserManagementController
+  AuthenticationController
+  BaseController
+
+Services (examples)
+  MetersEventFinalizeService / Impl
+  MeterEventValidateService / Impl
+  OpenEventService / Impl
+  MeterEventConnectService / Impl
+  ReportService / Impl
+  AuthorizationService / Impl
+
+Repositories
+  JdbcMetersEventFinalizeRepository
+  JdbcExecuteExternalCallRepository
+  JdbcOpenEventRepository
+  JdbcReportRepository
+  ... (Jdbc* pattern)
+
+Domain
+  MeterEventFinalize, MeterOpenEvent, MeterSearch, OpenEvent, SubEvent,
+  ExecuteExternalCall, OperatorDetail, etc.
+
+Resources
+  application.properties      – JNDI names, config paths, logging
+  db-queries.properties       – large set of SQL for events, meters, reports
+
+
+================================================================================
+PART 5 – THE OUTAGE TICKET REQUIREMENT (RECAP)
+================================================================================
+
+After a successful AMI Load Shed disconnect:
+
+  - Automatically create an NMS outage ticket
+  - Clue code: AMILS
+  - Power status: NL
+  - Route to AMILS work queue
+  - Remarks example:
+      "AMI Load Shed on Meter #### from the event XXXXXXXXXX performed on MM/DD/YY HH:MM."
+  - Start time = time of successful disconnect (HES response time)
+  - Link meter / event name / event id for traceability
+  - Publish message to NMS queue (Azure Service Bus / IBM MQ)
+  - BizTalk (or Boomi) creates the actual NMS trouble call
+
+Success signal in DB (already used by reports):
+  LSB_EVT_RESPONSE.event_code = 'EVT_REMOTE_DISCONNECT_SUCCESS'
+  joined to LSB_DISC_JOB, LSB_DISCONNECT_METERS, LSB_DISCONNECT_REQUESTS
+
+
+================================================================================
+PART 6 – HOW TO IMPLEMENT AMILS INSIDE RCC API ENGINE
+================================================================================
+
+Recommended approach: ADDITIVE module + optional scheduler / endpoint
+------------------------------------------------------------------------
+Do NOT change existing finalize/execute logic in a breaking way.
+Add a new package that only reads success data and publishes tickets.
+
+
+6.1 New package structure
+-------------------------
+
+  com.coned.ls.amils
+    domain/
+      AmilsTicket.java
+      AmilsTicketMessage.java      (XML / payload builder)
+    repository/
+      AmilsTicketRepository.java   (read success rows + stage tickets)
+    service/
+      AmilsTicketService.java      (stage + publish)
+    controller/
+      AmilsTicketController.java   (optional manual trigger / status)
+    config/
+      AmilsTicketScheduler.java    (optional cron inside this app)
+
+
+6.2 Database (one-time, additive)
+---------------------------------
+
+  CREATE TABLE AMI_LOAD_SHEDDING.LSB_AMILS_TICKETS (
+    ID, REQUEST_IDX, EVENT_NAME, BORO_MUNI, METER_NUMBER, ACCOUNT_NUMBER,
+    MAC_ID, DISCONNECT_TS, EXTERNAL_ID (UNIQUE), TICKET_STATUS,
+    REMARKS, CLUE_CODE DEFAULT 'AMILS', POWER_STATUS DEFAULT 'NL',
+    JOB_ID, CREATED_TS, UPDATED_TS, ERROR_MSG
+  );
+
+  Sequence: LSB_AMILS_TICKETS_SEQ
+  Index on (TICKET_STATUS, CREATED_TS)
+
+  Existing tables are READ ONLY by this feature.
+
+
+6.3 Discovery query (success without ticket)
+--------------------------------------------
+
+  SELECT dr.request_idx, dr.event_name, dr.boro_muni,
+         dm.meter_number, dm.mac_id, dj.job_id, ler.event_time
+  FROM LSB_DISCONNECT_REQUESTS dr
+  JOIN LSB_DISCONNECT_METERS dm ON dr.request_idx = dm.request_idx
+  JOIN LSB_DISC_JOB dj ON dj.request_idx = dm.request_idx
+       AND UPPER(dj.mac_id) = UPPER(dm.mac_id)
+  JOIN LSB_EVT_RESPONSE ler ON ler.job_id = dj.job_id
+       AND UPPER(ler.mac_id) = UPPER(dj.mac_id)
+  WHERE ler.event_code = 'EVT_REMOTE_DISCONNECT_SUCCESS'
+    AND NOT EXISTS (
+          SELECT 1 FROM LSB_AMILS_TICKETS t
+          WHERE t.meter_number = dm.meter_number
+            AND t.request_idx = dr.request_idx
+        )
+  ORDER BY ler.event_time
+  FETCH FIRST 50 ROWS ONLY;
+
+
+6.4 Processing steps (service)
+------------------------------
+
+  1. Find successful disconnects without a ticket (query above).
+  2. For each meter:
+       - Generate External ID: LSA{REQUEST_IDX}-{METER}-{8-char-UUID}
+       - Build remarks:
+           AMI Load Shed on Meter {meter} from the event {event}
+           performed on {MM/dd/yy HH:mm}.
+       - Insert row into LSB_AMILS_TICKETS with status PENDING.
+  3. Load PENDING tickets.
+  4. For each:
+       - Build CISII001-style XML (Clue AMILS, NL, remarks, start time,
+         External ID, Event Name, Meter).
+       - Publish to NMS queue (Azure Service Bus / IBM MQ).
+       - Update status to SENT or FAILED.
+
+
+6.5 When to run the logic (three options)
+-----------------------------------------
+
+  Option A – Scheduled job inside RCC API Engine (recommended if staying in this app)
+    - @EnableScheduling + @Scheduled(fixedDelayString = "${amils.cron.interval-ms}")
+    - Configurable interval (e.g. every 2 minutes)
+    - Feature flag: amils.ticket.enabled / amils.scheduler.enabled
+    - Zero change to existing request/response paths
+
+  Option B – Manual / ops REST endpoint only
+    - POST /rcc/amils/tickets/process
+    - GET  /rcc/amils/tickets/status
+    - Useful for testing and controlled runs
+
+  Option C – Hook after finalize / execute
+    - Call AmilsTicketService only after finalize success or after
+      ExecuteExternalCall success
+    - Usually TOO EARLY: HES success is written later by AOCC
+    - Prefer A or B unless you can reliably detect HES success in the same
+      request
+
+  Best practice for this codebase:
+    Use Option A (scheduler) + Option B (manual endpoint), both behind a
+    feature flag defaulting to OFF.
+
+
+6.6 Configuration (add to external config or application.properties)
+--------------------------------------------------------------------
+
+  amils.ticket.enabled=false
+  amils.scheduler.enabled=false
+  amils.cron.interval-ms=120000
+  amils.batch-size=50
+  amils.queue.type=log
+  # later: azure / ibmmq connection properties
+
+
+6.7 Integration with existing layers
+------------------------------------
+
+  Controllers
+    - Add AmilsTicketController only; do not alter RCCDisconnectController
+      method signatures or return types.
+
+  Services
+    - New AmilsTicketService only.
+    - Existing MetersEventFinalizeService / Execute paths stay unchanged.
+
+  Repositories
+    - New AmilsTicketRepository using the same oracleJdbcTemplate pattern
+      already used in JdbcMetersEventFinalizeRepository /
+      JdbcExecuteExternalCallRepository.
+
+  Transactions
+    - Staging insert is its own short transaction.
+    - Failure to publish must not roll back HES or finalize data.
+
+  Security
+    - New endpoints should follow the same interceptor / adid patterns as
+      other RCC APIs if exposed to operators.
+
+
+6.8 Publish to NMS
+------------------
+
+  Phase 1 (DEV/UAT)
+    - amils.queue.type=log → write full XML to application logs.
+
+  Phase 2 (PROD)
+    - Implement Azure Service Bus or IBM MQ client inside
+      AmilsTicketService.publishToQueue().
+    - Confirm queue name and External ID rules with NMS / BizTalk teams.
+    - BizTalk maps message to NMS trouble call (CISII001 style) with
+      Clue AMILS and routes to AMILS work queue.
+
+
+6.9 Non-impact checklist
+------------------------
+
+  [ ] No change to existing finalize/execute SQL or stored procedure calls
+  [ ] No change to existing controller request/response contracts
+  [ ] New table only; no ALTER on existing tables
+  [ ] Feature flag default OFF
+  [ ] Scheduler optional and off by default
+  [ ] Exceptions in AMILS path are caught and logged only
+  [ ] Smoke-test existing disconnect/connect/report APIs after deploy
+
+
+================================================================================
+PART 7 – RECOMMENDED IMPLEMENTATION SEQUENCE
+================================================================================
+
+  1. DBA runs LSB_AMILS_TICKETS DDL.
+  2. Add com.coned.ls.amils package (domain, repo, service, controller,
+     optional scheduler).
+  3. Add config properties with enabled=false.
+  4. Deploy to DEV; leave flag OFF; confirm existing RCC APIs still work.
+  5. Enable in DEV with queue.type=log; call POST /rcc/amils/tickets/process
+     or enable scheduler with a short interval.
+  6. Verify:
+       - Rows in LSB_AMILS_TICKETS
+       - XML in logs
+       - No errors in existing finalize/execute paths
+  7. Align message format with BizTalk / NMS.
+  8. Switch queue.type to azure or ibmmq in UAT/PROD.
+  9. Enable scheduler in PROD only after sign-off.
+
+
+================================================================================
+PART 8 – ALTERNATIVE: STANDALONE APP
+================================================================================
+
+If the team prefers zero code change inside RCC API Engine, the same logic
+can run as a separate scheduled Spring Boot process (LSA AMILS Outage Ticket
+App) that only reads the success tables and publishes tickets. That is
+architecturally cleaner for separation of concerns, but the requirement can
+still be met entirely inside RCC API Engine using the additive design above.
+
+
+================================================================================
+PART 9 – SUMMARY FOR LEADERSHIP
+================================================================================
+
+Current RCC API Engine
+  - REST backend for Load Shed RCC UI (disconnect/connect, finalize, search,
+    reports, users).
+  - Does not talk to HES directly; finalize/execute prepare work that AOCC
+    and HES complete.
+  - Does not create NMS outage tickets today.
+
+Enhancement
+  - After HES records a successful disconnect, automatically create and
+    publish an AMILS outage ticket to NMS.
+  - Implement as a new, feature-flagged package inside this application
+    (or as a separate cron app).
+  - Uses existing success data in LSB_EVT_RESPONSE / LSB_DISC_* tables.
+  - No impact on existing operator APIs when the flag is off.
+
+================================================================================
+END OF DOCUMENT
+================================================================================

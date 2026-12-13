@@ -1,0 +1,10 @@
+### Simple flow
+
+1. Existing LSA process disconnects meters via HES and records success.
+2. This new app (every 15 minutes by default):
+   - Finds successful disconnects that do not yet have a ticket
+   - Stages them in `LSB_AMILS_TICKETS` (PENDING)
+   - Builds the NMS message (Clue AMILS, Power NL, remarks with meter + event + time)
+   - Publishes to the NMS queue
+   - Marks ticket SENT / FAILED
+3. BizTalk creates the real NMS ticket in the AMILS work queue.
