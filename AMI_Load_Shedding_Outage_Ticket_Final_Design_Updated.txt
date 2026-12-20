@@ -1,0 +1,452 @@
+================================================================================
+AMI LOAD SHEDDING – OUTAGE TICKET CREATION
+FINAL IMPLEMENTATION DESIGN (Updated to match working code)
+================================================================================
+
+Approach: Event-by-Event Processing with Two Tracking Tables
+Scheduler Frequency: Every 10 minutes
+Ticket Creation Method: Publish XML message to IBM MQ queue (or log mode)
+
+--------------------------------------------------------------------------------
+1. RECOMMENDATION SUMMARY
+--------------------------------------------------------------------------------
+
+We implement **Approach 2 – Event-by-Event** processing.
+
+Reasons:
+- Better structure and monitoring (event-level + meter-level)
+- Scales better for large volumes
+- Aligns with how the existing Load Shed application works
+- Easier restart/recovery and failure handling
+- Cleaner duplicate prevention using unique constraints + atomic claims
+
+Key Principles:
+- Process event by event
+- Create **one outage ticket per meter** (individual meter level)
+- Never permanently exclude an event (meters arrive batch-by-batch)
+- Exclude only already processed meters
+- Use two dedicated tracking tables (isolated from existing production tables)
+- Atomic claim before publishing the ticket message to the queue
+- Ticket creation = successfully putting the XML payload onto the NMS / BizTalk queue
+  (no synchronous API response is expected)
+
+--------------------------------------------------------------------------------
+2. HIGH-LEVEL PROCESSING FLOW (Every 10 minutes)
+--------------------------------------------------------------------------------
+
+1. Register eligible events (MERGE)
+2. Fetch events that need evaluation
+3. For each event:
+   a. Register newly eligible meters (MERGE) with status = PENDING
+   b. Fetch PENDING + retryable FAILED meters from tracking table
+   c. Atomically claim each meter (status → PROCESSING)
+   d. Create outage ticket by publishing XML message to the queue
+   e. Update meter status to SUCCESS or FAILED (+ error message / retry count)
+4. Recalculate and update Event Summary counts & status
+5. Move to next event
+
+--------------------------------------------------------------------------------
+3. DATABASE DESIGN
+--------------------------------------------------------------------------------
+
+Schema: AMI_LOAD_SHEDDING
+
+--------------------------------------------------
+Table 1: METER_OUTAGE_EVENT_TRACKING  (Event Summary)
+--------------------------------------------------
+
+CREATE TABLE AMI_LOAD_SHEDDING.METER_OUTAGE_EVENT_TRACKING (
+    ID                  NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    REQUEST_IDX         NUMBER          NOT NULL,
+    EVENT_NAME          VARCHAR2(255)   NOT NULL,
+    BORO_MUNI           VARCHAR2(50)    NOT NULL,
+    STATUS              VARCHAR2(30)    DEFAULT 'PENDING' NOT NULL,
+    TOTAL_METERS       NUMBER          DEFAULT 0,
+    PROCESSED_METERS    NUMBER          DEFAULT 0,
+    FAILED_METERS       NUMBER          DEFAULT 0,
+    PENDING_METERS      NUMBER          DEFAULT 0,
+    CREATED_AT          TIMESTAMP       DEFAULT SYSTIMESTAMP,
+    UPDATED_AT          TIMESTAMP,
+    CONSTRAINT UK_OUTAGE_EVENT
+        UNIQUE (REQUEST_IDX, EVENT_NAME, BORO_MUNI)
+);
+
+-- Possible STATUS values:
+-- PENDING | PROCESSING | PARTIAL_FAILED | COMPLETED
+
+--------------------------------------------------
+Table 2: METER_OUTAGE_TRACKING  (Meter Detail)
+--------------------------------------------------
+
+CREATE TABLE AMI_LOAD_SHEDDING.METER_OUTAGE_TRACKING (
+    ID                  NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    EVENT_TRACKING_ID   NUMBER          NOT NULL,
+    METER_NUMBER        VARCHAR2(100)   NOT NULL,
+    ACCOUNT_NUMBER      VARCHAR2(100),
+    BUILDING_NUM        VARCHAR2(100),
+    PHONE1              VARCHAR2(100),
+    SERVICE_ADDRESS     VARCHAR2(500),
+    OUTAGE_TICKET_ID    VARCHAR2(100),   -- stores the externalId / correlation ID
+    STATUS              VARCHAR2(30)    DEFAULT 'PENDING' NOT NULL,
+    RETRY_COUNT         NUMBER          DEFAULT 0,
+    ERROR_MESSAGE       VARCHAR2(2000),
+    CREATED_AT          TIMESTAMP       DEFAULT SYSTIMESTAMP,
+    UPDATED_AT          TIMESTAMP,
+    PROCESSED_AT        TIMESTAMP,
+    CONSTRAINT FK_METER_OUTAGE_EVENT
+        FOREIGN KEY (EVENT_TRACKING_ID)
+        REFERENCES AMI_LOAD_SHEDDING.METER_OUTAGE_EVENT_TRACKING(ID),
+    CONSTRAINT UK_METER_OUTAGE_EVENT
+        UNIQUE (EVENT_TRACKING_ID, METER_NUMBER)
+);
+
+-- Possible STATUS values:
+-- PENDING | PROCESSING | SUCCESS | FAILED
+
+-- Indexes (recommended)
+CREATE INDEX IDX_MOT_EVENT_STATUS ON AMI_LOAD_SHEDDING.METER_OUTAGE_TRACKING (EVENT_TRACKING_ID, STATUS);
+CREATE INDEX IDX_MOT_STATUS_RETRY  ON AMI_LOAD_SHEDDING.METER_OUTAGE_TRACKING (STATUS, RETRY_COUNT);
+
+--------------------------------------------------------------------------------
+4. DETAILED SQL QUERIES
+--------------------------------------------------------------------------------
+
+--------------------------------------------------
+4.1 Register Eligible Events (MERGE)
+--------------------------------------------------
+-- Run at the start of every scheduled job
+
+MERGE INTO AMI_LOAD_SHEDDING.METER_OUTAGE_EVENT_TRACKING t
+USING (
+    SELECT DISTINCT
+        req.request_idx,
+        req.event_name,
+        req.boro_muni
+    FROM ami_load_shedding.lsb_disconnect_requests req
+    JOIN ami_load_shedding.lsb_disc_job job
+        ON req.request_idx = job.request_idx
+    JOIN ami_load_shedding.lsb_evt_response res
+        ON job.job_id = res.job_id
+    WHERE job.status IS NULL          -- adjust if your eligibility condition is different
+) src
+ON (
+    t.request_idx = src.request_idx
+    AND t.event_name = src.event_name
+    AND t.boro_muni = src.boro_muni
+)
+WHEN NOT MATCHED THEN
+    INSERT (REQUEST_IDX, EVENT_NAME, BORO_MUNI, STATUS)
+    VALUES (src.request_idx, src.event_name, src.boro_muni, 'PENDING');
+
+--------------------------------------------------
+4.2 Fetch Events That Need Evaluation
+--------------------------------------------------
+
+SELECT
+    evt.ID,
+    evt.REQUEST_IDX,
+    evt.EVENT_NAME,
+    evt.BORO_MUNI,
+    evt.STATUS
+FROM AMI_LOAD_SHEDDING.METER_OUTAGE_EVENT_TRACKING evt
+WHERE evt.STATUS IN ('PENDING', 'PROCESSING', 'PARTIAL_FAILED')
+   OR EXISTS (
+        SELECT 1
+        FROM ami_load_shedding.lsb_disc_job job
+        JOIN ami_load_shedding.lsb_evt_response res
+            ON job.job_id = res.job_id
+        WHERE job.request_idx = evt.request_idx
+          AND job.event_name = evt.event_name
+          AND job.boro_muni = evt.boro_muni
+          AND job.status IS NULL
+          AND NOT EXISTS (
+              SELECT 1
+              FROM AMI_LOAD_SHEDDING.METER_OUTAGE_TRACKING mt
+              WHERE mt.event_tracking_id = evt.id
+                AND mt.meter_number = job.meter_number
+                AND mt.status IN ('SUCCESS', 'PROCESSING')
+          )
+   )
+ORDER BY evt.CREATED_AT;
+
+--------------------------------------------------
+4.3 Register Newly Eligible Meters for an Event (MERGE)
+--------------------------------------------------
+
+MERGE INTO AMI_LOAD_SHEDDING.METER_OUTAGE_TRACKING mt
+USING (
+    SELECT DISTINCT
+        evt.id              AS event_tracking_id,
+        job.meter_number,
+        vel.account_number,
+        vel.building_num,
+        vel.phone1,
+        vel.service_address
+    FROM ami_load_shedding.lsb_disconnect_requests req
+    JOIN ami_load_shedding.lsb_disc_job job
+        ON req.request_idx = job.request_idx
+    JOIN ami_load_shedding.lsb_evt_response res
+        ON job.job_id = res.job_id
+    JOIN ami_load_shedding.ls_validate_event_list vel
+        ON vel.boro_muni   = job.boro_muni
+       AND vel.event_name  = job.event_name
+       AND vel.meter_number = job.meter_number
+    JOIN AMI_LOAD_SHEDDING.METER_OUTAGE_EVENT_TRACKING evt
+        ON evt.request_idx = req.request_idx
+       AND evt.event_name  = req.event_name
+       AND evt.boro_muni   = req.boro_muni
+    WHERE req.request_idx = :requestIdx
+      AND req.event_name  = :eventName
+      AND req.boro_muni   = :boroMuni
+      AND job.status IS NULL
+) src
+ON (
+    mt.event_tracking_id = src.event_tracking_id
+    AND mt.meter_number  = src.meter_number
+)
+WHEN NOT MATCHED THEN
+    INSERT (
+        EVENT_TRACKING_ID,
+        METER_NUMBER,
+        ACCOUNT_NUMBER,
+        BUILDING_NUM,
+        PHONE1,
+        SERVICE_ADDRESS,
+        STATUS
+    )
+    VALUES (
+        src.event_tracking_id,
+        src.meter_number,
+        src.account_number,
+        src.building_num,
+        src.phone1,
+        src.service_address,
+        'PENDING'
+    );
+
+--------------------------------------------------
+4.4 Fetch Pending / Retryable Meters for Processing
+--------------------------------------------------
+
+SELECT
+    mt.ID,
+    mt.METER_NUMBER,
+    mt.ACCOUNT_NUMBER,
+    mt.BUILDING_NUM,
+    mt.PHONE1,
+    mt.SERVICE_ADDRESS,
+    mt.RETRY_COUNT
+FROM AMI_LOAD_SHEDDING.METER_OUTAGE_TRACKING mt
+WHERE mt.EVENT_TRACKING_ID = :eventTrackingId
+  AND (
+        mt.STATUS = 'PENDING'
+     OR (mt.STATUS = 'FAILED' AND mt.RETRY_COUNT < 3)
+  )
+ORDER BY mt.ID;
+
+--------------------------------------------------
+4.5 Atomic Claim of a Meter (before publishing to queue)
+--------------------------------------------------
+-- Must affect exactly 1 row; otherwise skip (already claimed by another instance)
+
+UPDATE AMI_LOAD_SHEDDING.METER_OUTAGE_TRACKING
+SET STATUS     = 'PROCESSING',
+    UPDATED_AT = SYSTIMESTAMP
+WHERE ID = :meterTrackingId
+  AND (
+        STATUS = 'PENDING'
+     OR (STATUS = 'FAILED' AND RETRY_COUNT < 3)
+  );
+
+-- In Java: if (updatedRows != 1) → skip this meter
+
+--------------------------------------------------
+4.6 Update Meter Status after Queue Publish
+--------------------------------------------------
+
+-- Success (message successfully put on the queue)
+UPDATE AMI_LOAD_SHEDDING.METER_OUTAGE_TRACKING
+SET STATUS           = 'SUCCESS',
+    OUTAGE_TICKET_ID = :ticketId,          -- externalId / correlation ID
+    PROCESSED_AT     = SYSTIMESTAMP,
+    UPDATED_AT       = SYSTIMESTAMP,
+    ERROR_MESSAGE    = NULL
+WHERE ID = :meterTrackingId;
+
+-- Failure (publish failed or exception)
+UPDATE AMI_LOAD_SHEDDING.METER_OUTAGE_TRACKING
+SET STATUS        = 'FAILED',
+    RETRY_COUNT   = RETRY_COUNT + 1,
+    ERROR_MESSAGE = :errorMsg,
+    UPDATED_AT    = SYSTIMESTAMP
+WHERE ID = :meterTrackingId;
+
+--------------------------------------------------
+4.7 Recalculate Event Summary
+--------------------------------------------------
+
+UPDATE AMI_LOAD_SHEDDING.METER_OUTAGE_EVENT_TRACKING evt
+SET (
+    TOTAL_METERS,
+    PROCESSED_METERS,
+    FAILED_METERS,
+    PENDING_METERS,
+    STATUS,
+    UPDATED_AT
+) = (
+    SELECT
+        COUNT(*),
+        NVL(SUM(CASE WHEN mt.status = 'SUCCESS' THEN 1 ELSE 0 END), 0),
+        NVL(SUM(CASE WHEN mt.status = 'FAILED'  THEN 1 ELSE 0 END), 0),
+        NVL(SUM(CASE WHEN mt.status IN ('PENDING', 'PROCESSING') THEN 1 ELSE 0 END), 0),
+        CASE
+            WHEN COUNT(*) = 0 THEN 'PENDING'
+            WHEN COUNT(*) = SUM(CASE WHEN mt.status = 'SUCCESS' THEN 1 ELSE 0 END)
+                THEN 'COMPLETED'
+            WHEN SUM(CASE WHEN mt.status = 'FAILED' THEN 1 ELSE 0 END) > 0
+                THEN 'PARTIAL_FAILED'
+            ELSE 'PROCESSING'
+        END,
+        SYSTIMESTAMP
+    FROM AMI_LOAD_SHEDDING.METER_OUTAGE_TRACKING mt
+    WHERE mt.EVENT_TRACKING_ID = evt.ID
+)
+WHERE evt.ID = :eventTrackingId;
+
+--------------------------------------------------------------------------------
+5. TICKET CREATION DETAILS (Queue-Based)
+--------------------------------------------------------------------------------
+
+Ticket creation is performed by publishing an XML message to the NMS / BizTalk queue.
+There is **no synchronous REST/SOAP API call**.
+
+### Message Format
+The payload follows the TRBL-MQ-RECORD-LAYOUT structure and contains:
+- EXTERNAL-ID          (generated correlation / ticket reference)
+- CLUE-CODE            = AMILS
+- POWER-STATUS         = NL
+- ACCOUNT-NUMBER
+- METER-NUMBER
+- EVENT-NAME
+- EVENT-ID             (REQUEST_IDX)
+- BORO-MUNI
+- DISCONNECT-TIMESTAMP
+- REMARKS
+
+### Queue Modes (configurable)
+| Value   | Behaviour                                      |
+|---------|------------------------------------------------|
+| log     | Writes full XML to application log (DEV/UAT)   |
+| ibmmq   | Real IBM MQ put to the configured NMS queue    |
+
+### Success Criteria
+- Success = the message was successfully put onto the queue (or logged in log mode).
+- The application does **not** wait for an acknowledgement from NMS.
+- The generated externalId is stored in OUTAGE_TICKET_ID for tracking.
+
+--------------------------------------------------------------------------------
+6. SPRING BOOT STRUCTURE
+--------------------------------------------------------------------------------
+
+OutageTicketScheduler
+    │
+    └── OutageEventService
+            │
+            ├── registerEligibleEvents()
+            ├── fetchEventsNeedingWork()
+            │
+            └── processOneEvent(event)
+                    │
+                    ├── registerNewMeters(event)
+                    ├── fetchPendingMeters(event)
+                    ├── for each meter:
+                    │       ├── claimMeter(meter)               // atomic UPDATE
+                    │       ├── createOutageTicket(meter)       // build XML + publish to queue
+                    │       └── updateMeterStatus(...)
+                    │
+                    └── updateEventSummary(event)
+
+Key classes:
+- OutageTrackingRepository   → all MERGE / claim / summary SQLs
+- AmilsTicketMessage         → builds the XML payload
+- IbmMqPublisher             → optional real MQ publisher
+
+Configuration (application.properties):
+
+amils.scheduler.enabled=true
+amils.cron.interval-ms=600000          # 10 minutes
+amils.batch-size=100
+amils.retry.max-attempts=3
+amils.queue.type=log                   # or ibmmq
+
+--------------------------------------------------------------------------------
+7. IMPORTANT DESIGN NOTES & CAVEATS
+--------------------------------------------------------------------------------
+
+1. **Batch-wise meter arrival**
+   - Disconnect jobs insert meters in batches, not all at once.
+   - An event must remain eligible across multiple scheduler runs until all meters are processed.
+   - Never permanently exclude an event just because STATUS = 'COMPLETED'.
+   - Always re-check source tables for newly arrived meters.
+
+2. **Atomic Claim is mandatory**
+   - Prevents two concurrent scheduler instances from creating duplicate tickets for the same meter.
+
+3. **One Ticket per Meter**
+   - Confirmed design decision: create individual outage tickets (one XML message per meter).
+
+4. **Isolation**
+   - Tracking tables are completely separate → no interference with AOC or existing Load Shed processes.
+
+5. **Error Handling**
+   - Failures are logged + stored in ERROR_MESSAGE + RETRY_COUNT is incremented.
+   - Meters are retried up to max-attempts times.
+
+6. **Stale PROCESSING recovery**
+   - Recommended: add a recovery step that resets records stuck in PROCESSING longer than X minutes back to PENDING/FAILED.
+
+7. **Queue is the ticket creation mechanism**
+   - Success is defined as successful publish to the queue.
+   - No response from the ticket system is expected or processed.
+
+--------------------------------------------------------------------------------
+8. FINAL EXECUTION CHECKLIST (Per Scheduler Run)
+--------------------------------------------------------------------------------
+
+Step 1  → Register eligible events (MERGE)
+Step 2  → Fetch events that still need work
+Step 3  → For each event:
+          a. Register newly eligible meters (MERGE)
+          b. Fetch PENDING + retryable FAILED meters
+          c. Claim → Publish XML to queue → Update Status (loop)
+          d. Recalculate Event Summary
+Step 4  → Log summary statistics
+Step 5  → End
+
+--------------------------------------------------------------------------------
+9. VERIFICATION QUERIES (Useful during testing)
+--------------------------------------------------------------------------------
+
+-- Recent disconnect requests
+SELECT * FROM AMI_LOAD_SHEDDING.LSB_DISCONNECT_REQUESTS
+ORDER BY INSERT_TIME DESC;
+
+-- Specific event jobs
+SELECT * FROM AMI_LOAD_SHEDDING.LSB_DISC_JOB
+WHERE EVENT_NAME = 'Chelsea.Now.12/18/26-11:14:49.CARBALLIDOA.1st_80Pct';
+
+-- Responses
+SELECT * FROM AMI_LOAD_SHEDDING.LSB_EVT_RESPONSE
+ORDER BY INSERT_TIME DESC;
+
+-- Tracking tables
+SELECT * FROM AMI_LOAD_SHEDDING.METER_OUTAGE_EVENT_TRACKING
+ORDER BY CREATED_AT DESC;
+
+SELECT * FROM AMI_LOAD_SHEDDING.METER_OUTAGE_TRACKING
+WHERE EVENT_TRACKING_ID = :id
+ORDER BY ID;
+
+================================================================================
+END OF UPDATED FINAL DESIGN DOCUMENT
+================================================================================
